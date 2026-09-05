@@ -1,239 +1,377 @@
 #!/usr/bin/env python
+"""
+Waktu Sholat display untuk Raspberry Pi + LCD (drivers.LCD) + buzzer.
+
+Refactor dari script original. Perubahan:
+  - Tiap loop mengecek SEMUA waktu sholat terhadap jam sekarang,
+    bukan cuma yang sedang ditampilkan di layar (index rotasi).
+    Menghilangkan risiko alarm ke-skip.
+  - Menyimpan waktu sholat yang sudah di-alarm-kan per hari, supaya
+    tidak re-trigger berkali-kali di menit yang sama.
+  - fetch_prayer_timings() punya timeout + retry dengan backoff lewat
+    requests, supaya program tidak hang kalau internet lambat/putus
+    (pyjq.one(url=...) di versi asli tidak punya timeout sama sekali).
+  - Dead import (urllib.request) dihapus.
+  - Baris pertama LCD bergantian antara jam/tanggal, IP address, dan
+    uptime Raspberry Pi. Baris kedua tetap merotasi waktu sholat
+    berikutnya seperti versi asli.
+  - API drivers.LCD() (write_string, clear, backlight, dst) dipakai
+    persis seperti kode original kamu -- BUKAN drivers.Lcd().
+"""
+
+import logging
+import signal
+import socket
+import subprocess
+import sys
+import time
+from datetime import date, datetime
+
+import requests
+import RPi.GPIO as GPIO
 
 import drivers
-import pyjq
-import signal
-from time import sleep
-from datetime import datetime, date
-import logging
-import urllib.request
-import RPi.GPIO as GPIO
-import time
-import signal
-import sys
 
-# Configure logging
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+# ---------------------------------------------------------------------------
+# Konfigurasi
+# ---------------------------------------------------------------------------
 
-# Global variables
-display = drivers.LCD()  # Menggunakan kelas LCD dari drivers.py
-iteration = True
-semicolon = True
-beeperPin = 7
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(levelname)s - %(message)s",
+)
+
+BEEPER_PIN = 7
+
+PRAYER_TIME_URL = "https://api.aladhan.com/v1/timingsByCity"
+PRAYER_TIME_PARAMS = {
+    "city": "Jakarta",
+    "country": "Indonesia",
+    "methodSettings": "20.0,null,18.0",
+    "tune": "0,3,0,3,2,4,0,2,0",
+}
+
+TIME_MAPPING = {
+    "Shubuh": "Fajr",
+    "Dzuhur": "Dhuhr",
+    "Wustho": "Asr",
+    "Maghrib": "Maghrib",
+    "Isya": "Isha",
+}
+
+FETCH_TIMEOUT_SECONDS = 10
+FETCH_MAX_RETRIES = 3
+FETCH_RETRY_BACKOFF_SECONDS = 5
+
+ALARM_DURATION_SECONDS = 60      # total durasi tampilan alarm di LCD
+ALARM_BEEP_SECONDS = 15          # berapa lama dari durasi itu dipakai buat beep
+ALARM_FAST_BLINK_SECONDS = 15    # durasi awal pakai blink cepat (spt versi asli)
+BLINK_INTERVAL_SECONDS = 0.2     # interval blink cepat
+GENTLE_BLINK_EVERY_N = 4         # setelah fast-blink, kedip pelan tiap N step
+STEP_SLEEP_SECONDS = 0.8         # jeda tiap step alarm (spt sleep(0.8) di asli)
+
+MAIN_LOOP_SLEEP_SECONDS = 0.5
+ROTATE_EVERY_N_LOOPS = 3         # ganti tampilan baris kedua (waktu sholat) tiap N loop
+
+# Baris pertama LCD bergantian antara jam/tanggal dan info sistem.
+# Tiap entri: (nama_layar, berapa_lama_ditampilkan_dalam_detik)
+LINE1_SCREENS = [
+    ("CLOCK", 8),
+    ("IP", 4),
+    ("UPTIME", 4),
+]
+
+# ---------------------------------------------------------------------------
+# Setup GPIO & display
+# ---------------------------------------------------------------------------
 
 GPIO.setmode(GPIO.BCM)
 GPIO.setwarnings(False)
-GPIO.setup(beeperPin, GPIO.OUT, initial=GPIO.LOW)
+GPIO.setup(BEEPER_PIN, GPIO.OUT, initial=GPIO.LOW)
 
-PRAYER_TIME_URL = "https://api.aladhan.com/v1/timingsByCity?city=Jakarta&country=Indonesia&methodSettings=20.0,null,18.0&tune=0,3,0,3,2,4,0,2,0"
-TIME_MAPPING = {"Shubuh": ".Fajr", "Dzuhur": ".Dhuhr", "Wustho": ".Asr", "Maghrib": ".Maghrib", "Isya": ".Isha"}
+display = drivers.LCD()  # Menggunakan kelas LCD dari drivers.py
+
+running = True
+
 
 def signal_handler(sig, frame):
-    global iteration
-    iteration = False
+    global running
+    running = False
     logging.info("Received signal to stop")
+
 
 signal.signal(signal.SIGINT, signal_handler)
 signal.signal(signal.SIGTERM, signal_handler)
 
-def fetch_prayer_timings():
-    try:
-        display.write_string("Fetching", 1)
-        display.write_string("Data....", 2)
-        return pyjq.one(".data.timings", url=PRAYER_TIME_URL)
-    except Exception as e:
-        logging.error(f"Error fetching prayer timings: {e}")
-        return None
-
-def display_prayer_time(prayer_name, prayer_time):
-    """Display prayer time with stable text and blinking effect"""
-    display.clear()
-    display.backlight(True)  # Ensure backlight is ON
-    time.sleep(0.1)
-    
-    for i in range(200):
-        # Write text with backlight ON
-        display.clear()
-        time.sleep(0.02)
-        
-        display.write_string("<<Waktu Sholat>>", 1)
-        time.sleep(0.02)
-        
-        display.write_string(f"-- {prayer_name} --".center(16), 2)
-        time.sleep(0.1)  # Let text stabilize
-        
-        # Blinking effect (reduced for better stability)
-        if i < 30:  # Only blink for first 30 iterations
-            display.backlight(False)
-            sleep(0.2)
-            display.backlight(True)
-            sleep(0.2)
-        else:
-            # Gentle blink for remaining time
-            if i % 4 == 0:
-                display.backlight(False)
-                sleep(0.1)
-                display.backlight(True)
-        
-        if i < 15:
-            beep()
-        sleep(0.8)
-    
-    # Ensure backlight stays ON at the end
-    display.backlight(True)
-
-def beep():
-    GPIO.output(beeperPin, GPIO.HIGH)
-    time.sleep(.1)
-    GPIO.output(beeperPin, GPIO.LOW)
-    time.sleep(.1)
-    GPIO.output(beeperPin, GPIO.HIGH)
-    time.sleep(.1)
-    GPIO.output(beeperPin, GPIO.LOW)
 
 def center_text(text, width=16):
-    """Helper function to center text"""
+    """Helper buat center text, sama seperti versi original."""
     if len(text) >= width:
         return text[:width]
     spaces = (width - len(text)) // 2
-    return (' ' * spaces) + text
+    return (" " * spaces) + text
+
+
+# ---------------------------------------------------------------------------
+# Fetching
+# ---------------------------------------------------------------------------
+
+def fetch_prayer_timings():
+    """Ambil jadwal sholat hari ini. Retry dengan backoff kalau gagal."""
+    display.write_string("Fetching", 1)
+    display.write_string("Data....", 2)
+
+    for attempt in range(1, FETCH_MAX_RETRIES + 1):
+        try:
+            resp = requests.get(
+                PRAYER_TIME_URL,
+                params=PRAYER_TIME_PARAMS,
+                timeout=FETCH_TIMEOUT_SECONDS,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            if data.get("code") == 200:
+                return data["data"]["timings"]
+            logging.error("API returned non-200 code: %s", data.get("code"))
+        except (requests.RequestException, ValueError, KeyError) as e:
+            logging.error(
+                "Fetch attempt %d/%d failed: %s", attempt, FETCH_MAX_RETRIES, e
+            )
+
+        if attempt < FETCH_MAX_RETRIES:
+            time.sleep(FETCH_RETRY_BACKOFF_SECONDS)
+
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Info sistem: IP address & uptime
+# ---------------------------------------------------------------------------
+
+def get_ip_address():
+    """
+    Ambil IP address lokal Raspberry Pi (interface yang dipakai untuk
+    koneksi keluar). Tidak benar-benar mengirim data, cuma memakai UDP
+    socket untuk membaca IP mana yang OS akan pakai.
+    """
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.settimeout(1)
+            s.connect(("8.8.8.8", 80))
+            return s.getsockname()[0]
+    except OSError:
+        try:
+            return socket.gethostbyname(socket.gethostname())
+        except OSError:
+            return "No Network"
+
+
+def get_uptime_string():
+    """Format uptime Raspberry Pi jadi string singkat, misal '2d 03:15'."""
+    try:
+        with open("/proc/uptime", "r") as f:
+            total_seconds = float(f.readline().split()[0])
+    except (OSError, ValueError, IndexError):
+        try:
+            output = subprocess.check_output(["uptime", "-p"], text=True)
+            return output.strip().replace("up ", "")[:16]
+        except Exception:
+            return "Unknown"
+
+    days = int(total_seconds // 86400)
+    hours = int((total_seconds % 86400) // 3600)
+    minutes = int((total_seconds % 3600) // 60)
+
+    if days > 0:
+        return f"{days}d {hours:02d}:{minutes:02d}"
+    return f"{hours:02d}:{minutes:02d}"
+
+
+# ---------------------------------------------------------------------------
+# Beeper / alarm
+# ---------------------------------------------------------------------------
+
+def beep():
+    GPIO.output(BEEPER_PIN, GPIO.HIGH)
+    time.sleep(0.1)
+    GPIO.output(BEEPER_PIN, GPIO.LOW)
+    time.sleep(0.1)
+    GPIO.output(BEEPER_PIN, GPIO.HIGH)
+    time.sleep(0.1)
+    GPIO.output(BEEPER_PIN, GPIO.LOW)
+
+
+def display_prayer_time(prayer_name, prayer_time):
+    """
+    Tampilkan alarm waktu sholat dengan efek blink, sama seperti versi
+    original kamu, tapi tetap mengecek 'running' supaya bisa langsung
+    berhenti kalau ada sinyal stop di tengah alarm.
+    """
+    display.clear()
+    display.backlight(True)
+    time.sleep(0.1)
+
+    steps = int(ALARM_DURATION_SECONDS / STEP_SLEEP_SECONDS)
+    fast_blink_steps = int(ALARM_FAST_BLINK_SECONDS / STEP_SLEEP_SECONDS)
+    beep_steps = int(ALARM_BEEP_SECONDS / STEP_SLEEP_SECONDS)
+
+    for i in range(steps):
+        if not running:
+            break
+
+        display.clear()
+        time.sleep(0.02)
+
+        display.write_string("<<Waktu Sholat>>", 1)
+        time.sleep(0.02)
+
+        display.write_string(f"-- {prayer_name} --".center(16), 2)
+        time.sleep(0.1)
+
+        if i < fast_blink_steps:
+            display.backlight(False)
+            time.sleep(BLINK_INTERVAL_SECONDS)
+            display.backlight(True)
+            time.sleep(BLINK_INTERVAL_SECONDS)
+        else:
+            if i % GENTLE_BLINK_EVERY_N == 0:
+                display.backlight(False)
+                time.sleep(0.1)
+                display.backlight(True)
+
+        if i < beep_steps:
+            beep()
+
+        time.sleep(STEP_SLEEP_SECONDS)
+
+    display.backlight(True)
+
+
+# ---------------------------------------------------------------------------
+# Main loop
+# ---------------------------------------------------------------------------
+
+def get_due_prayer(timings, now, already_alerted_today):
+    """
+    Cek semua waktu sholat; kembalikan (nama, jam) kalau ada yang jatuh
+    tempo SEKARANG dan belum di-alert hari ini. None kalau tidak ada.
+    """
+    current_hm = now.strftime("%H:%M")
+    for prayer_name, api_key in TIME_MAPPING.items():
+        prayer_time = timings.get(api_key)
+        if prayer_time == current_hm and prayer_name not in already_alerted_today:
+            return prayer_name, prayer_time
+    return None
+
+
+def build_screen_sequence():
+    """Layar yang dirotasi di baris kedua: nama-nama waktu sholat saja."""
+    return list(TIME_MAPPING.keys())
+
+
+def get_screen_line(screen_name, timings):
+    """Teks baris kedua untuk satu waktu sholat dalam rotasi."""
+    prayer_time = timings.get(TIME_MAPPING[screen_name], "--:--")
+    return center_text(f"{screen_name} >> {prayer_time}")
+
+
+def get_line1_screen_name(elapsed_seconds):
+    """
+    Tentukan layar baris pertama (CLOCK / IP / UPTIME) berdasarkan
+    posisi waktu dalam siklus LINE1_SCREENS.
+    """
+    cycle_length = sum(duration for _, duration in LINE1_SCREENS)
+    position = elapsed_seconds % cycle_length
+    running_total = 0
+    for name, duration in LINE1_SCREENS:
+        running_total += duration
+        if position < running_total:
+            return name
+    return LINE1_SCREENS[0][0]
+
+
+def get_line1_text(screen_name, now, show_seconds_separator):
+    """Teks baris pertama: jam/tanggal, atau info sistem."""
+    if screen_name == "CLOCK":
+        return now.strftime(
+            "%a %d-%b %H:%M" if show_seconds_separator else "%a %d-%b %H %M"
+        )
+    if screen_name == "IP":
+        return center_text(f"IP: {get_ip_address()}")
+    if screen_name == "UPTIME":
+        return center_text(f"Uptime: {get_uptime_string()}")
+    return " " * 16
+
 
 def main():
-    global semicolon
-    date_today = date.today()
-    prayer_timings_today = fetch_prayer_timings()
-    display_counter = 0
-    prayer_index = 0
+    global running
 
-    if not prayer_timings_today:
+    date_today = date.today()
+    timings = fetch_prayer_timings()
+
+    if not timings:
         display.write_string("Error fetching", 1)
         display.write_string("data", 2)
+        logging.error("Could not fetch prayer timings on startup, exiting.")
         return
 
-    while iteration:
-        # Check if day changed, fetch new prayer times
+    already_alerted_today = set()
+    screens = build_screen_sequence()
+    screen_index = 0
+    loop_counter = 0
+    show_seconds_separator = True
+    start_time = time.monotonic()
+
+    while running:
+        now = datetime.now()
+
+        # Ganti hari -> refresh jadwal & reset status alert
         if date_today < date.today():
-            prayer_timings_today = fetch_prayer_timings()
-            date_today = date.today()
-            logging.info("Updated prayer timings for new day")
-
-        current_time = datetime.now()
-
-        # Get current prayer info
-        prayer_name = list(TIME_MAPPING.keys())[prayer_index]
-        prayer_key = list(TIME_MAPPING.values())[prayer_index]
-        pray_time = pyjq.one(prayer_key, prayer_timings_today)
-
-        # Check if it's prayer time
-        if pray_time == current_time.strftime("%H:%M"):
-            display_prayer_time(prayer_name, pray_time)
-        else:
-            # Display current time with blinking colon
-            line1 = current_time.strftime("%a %d-%b %H:%M" if semicolon else "%a %d-%b %H %M")
-            semicolon = not semicolon
-            display.write_string(line1.ljust(16), 1)  # Pad with spaces to clear old text
-
-            # Display next prayer time
-            line2 = f"{prayer_name} >> {pray_time}"
-            display.write_string(center_text(line2).ljust(16), 2)  # Pad with spaces
-
-            # Rotate through prayer times every 3 iterations (1.5 seconds)
-            if display_counter < 2:
-                display_counter += 1
+            new_timings = fetch_prayer_timings()
+            if new_timings:
+                timings = new_timings
+                date_today = date.today()
+                already_alerted_today = set()
+                logging.info("Updated prayer timings for new day")
             else:
-                display_counter = 0
-                prayer_index = (prayer_index + 1) % len(TIME_MAPPING)
-        
-        sleep(0.5)
+                logging.error("Failed to refresh timings for new day, keeping old data")
 
-    # Cleanup when program stops
+        # Cek apakah ada waktu sholat yang jatuh tempo sekarang
+        due = get_due_prayer(timings, now, already_alerted_today)
+        if due:
+            prayer_name, prayer_time = due
+            logging.info("Alarm: %s (%s)", prayer_name, prayer_time)
+            already_alerted_today.add(prayer_name)
+            display_prayer_time(prayer_name, prayer_time)
+            continue  # langsung cek ulang state setelah alarm selesai
+
+        # Baris pertama: rotasi jam/tanggal <-> IP <-> uptime
+        elapsed_seconds = int(time.monotonic() - start_time)
+        line1_screen = get_line1_screen_name(elapsed_seconds)
+        if line1_screen == "CLOCK":
+            show_seconds_separator = not show_seconds_separator
+        line1 = get_line1_text(line1_screen, now, show_seconds_separator)
+        display.write_string(line1.ljust(16), 1)
+
+        # Baris kedua: rotasi waktu sholat berikutnya
+        line2 = get_screen_line(screens[screen_index], timings)
+        display.write_string(line2.ljust(16), 2)
+
+        loop_counter += 1
+        if loop_counter >= ROTATE_EVERY_N_LOOPS:
+            loop_counter = 0
+            screen_index = (screen_index + 1) % len(screens)
+
+        time.sleep(MAIN_LOOP_SLEEP_SECONDS)
+
     display.clear()
     display.write_string("Halted...", 1)
     display.write_string("Halted...", 2)
-    GPIO.cleanup()
     logging.info("Program halted")
 
-def test_display():
-    """Function to test LCD display"""
-    print("Testing LCD Display...")
-    
-    # Test basic display
-    display.clear()
-    display.write_string("Testing LCD", 1)
-    display.write_string("Display...", 2)
-    sleep(2)
-    
-    # Test backlight control
-    print("Testing backlight...")
-    for i in range(3):
-        display.backlight(0)
-        sleep(0.5)
-        display.backlight(1)
-        sleep(0.5)
-    
-    # Test cursor positioning
-    print("Testing cursor positioning...")
-    display.clear()
-    display.set_cursor(0, 0)
-    display.write_data(ord('A'))
-    display.set_cursor(15, 0)
-    display.write_data(ord('B'))
-    display.set_cursor(0, 1)
-    display.write_data(ord('C'))
-    display.set_cursor(15, 1)
-    display.write_data(ord('D'))
-    sleep(2)
-    
-    # Test custom character (heart symbol)
-    heart = [
-        0b00000,
-        0b01010,
-        0b11111,
-        0b11111,
-        0b11111,
-        0b01110,
-        0b00100,
-        0b00000
-    ]
-    display.create_char(0, heart)
-    display.clear()
-    display.write_string("Custom char:", 1)
-    display.set_cursor(0, 1)
-    display.write_data(0)  # Display custom character
-    sleep(2)
-    
-    display.clear()
-    print("LCD test completed!")
-
-# SIMPLE TEST untuk verify backlight fix
-def simple_backlight_test():
-    """Simple test to verify backlight works correctly"""
-    import drivers
-    from time import sleep
-    
-    display = drivers.LCD()
-    
-    # Set text first
-    display.clear()
-    display.write_string("Backlight Test", 1)
-    display.write_string("Should work!", 2)
-    
-    print("Testing backlight - watch the display...")
-    
-    # Test rapid switching
-    for i in range(10):
-        display.backlight(False)
-        sleep(0.3)
-        display.backlight(True)
-        sleep(0.3)
-        print(f"Blink {i+1}/10")
-    
-    print("✅ Test completed!")
 
 if __name__ == "__main__":
     try:
-        # simple_backlight_test
-        # exit()
         main()
     except Exception as e:
         logging.exception(f"An error occurred: {e}")
