@@ -1,25 +1,35 @@
-#!/usr/bin/env python
+#!/usr/bin/env python3
 """
-Waktu Sholat display untuk Raspberry Pi + LCD (drivers.LCD) + buzzer.
+Waktu Sholat display untuk Raspberry Pi + LCD I2C (RPLCD) + buzzer.
 
-Refactor dari script original. Perubahan:
-  - Tiap loop mengecek SEMUA waktu sholat terhadap jam sekarang,
-    bukan cuma yang sedang ditampilkan di layar (index rotasi).
-    Menghilangkan risiko alarm ke-skip.
-  - Menyimpan waktu sholat yang sudah di-alarm-kan per hari, supaya
-    tidak re-trigger berkali-kali di menit yang sama.
-  - fetch_prayer_timings() punya timeout + retry dengan backoff lewat
-    requests, supaya program tidak hang kalau internet lambat/putus
-    (pyjq.one(url=...) di versi asli tidak punya timeout sama sekali).
-  - Dead import (urllib.request) dihapus.
-  - Baris pertama LCD bergantian antara jam/tanggal, IP address, dan
-    uptime Raspberry Pi. Baris kedua tetap merotasi waktu sholat
-    berikutnya seperti versi asli.
-  - API drivers.LCD() (write_string, clear, backlight, dst) dipakai
-    persis seperti kode original kamu -- BUKAN drivers.Lcd().
+Disesuaikan dari versi drivers.LCD()/RPi.GPIO ke kondisi Raspberry Pi
+saat ini (Model B Rev 2, OS Trixie):
+
+  - LCD fisik Anda sekarang pakai backpack I2C (PCF8574, address 0x27,
+    di bus I2C1 yang sama dengan OLED putih), jadi drivers.LCD() (LCD
+    parallel/GPIO) diganti RPLCD.i2c.CharLCD. Dibuat adapter LCDAdapter
+    supaya seluruh logic di bawahnya (write_string(text, line), clear(),
+    backlight()) TIDAK perlu diubah -- cuma driver-nya yang diganti.
+  - RPi.GPIO diganti gpiozero dengan pin factory lgpio, karena RPi.GPIO
+    sering gak kompatibel di OS Trixie.
+  - Beeper dipindah dari GPIO7 ke GPIO17 sesuai permintaan. Catatan:
+    GPIO7 sebenarnya BENTROK dengan tombol SW rotary encoder di project
+    ini, jadi pemindahan ke GPIO17 ini juga menghindari konflik pin.
+  - Semua logic waktu sholat, alarm, rotasi baris LCD, fetch API dengan
+    retry/backoff -- TIDAK diubah, persis seperti yang sudah Anda susun.
+
+PENTING: LCD ini juga dipakai oleh menu_oled_rotary.py (sebagai jam/
+tanggal real-time di background thread). Jangan jalankan dua-duanya
+bersamaan -- mereka bakal rebutan kontrol I2C address yang sama (0x27).
+Pilih salah satu, atau nanti kita gabungkan jadi satu program.
+
+Wiring buzzer:
+  + -> GPIO17 (pin 11)
+  - -> GND
 """
 
 import logging
+import os
 import signal
 import socket
 import subprocess
@@ -28,9 +38,11 @@ import time
 from datetime import date, datetime
 
 import requests
-import RPi.GPIO as GPIO
 
-import drivers
+os.environ["GPIOZERO_PIN_FACTORY"] = "lgpio"
+from gpiozero import OutputDevice
+
+from RPLCD.i2c import CharLCD
 
 # ---------------------------------------------------------------------------
 # Konfigurasi
@@ -41,7 +53,10 @@ logging.basicConfig(
     format="%(asctime)s - %(levelname)s - %(message)s",
 )
 
-BEEPER_PIN = 7
+BEEPER_PIN = 17  # dipindah dari GPIO7 (bentrok dengan SW rotary encoder)
+
+LCD_ADDRESS = 0x27  # sama seperti LCD_ADDRESS di menu_oled_rotary.py
+LCD_PORT = 1        # bus I2C1 (hardware), numpang bareng OLED putih
 
 PRAYER_TIME_URL = "https://api.aladhan.com/v1/timingsByCity"
 PRAYER_TIME_PARAMS = {
@@ -82,14 +97,45 @@ LINE1_SCREENS = [
 ]
 
 # ---------------------------------------------------------------------------
+# Adapter LCD: bikin RPLCD punya API yang sama seperti drivers.LCD() lama
+# ---------------------------------------------------------------------------
+
+
+class LCDAdapter:
+    """Wrapper RPLCD.i2c.CharLCD supaya API-nya sama seperti drivers.LCD():
+    write_string(text, line), clear(), backlight(bool)."""
+
+    def __init__(self, address=LCD_ADDRESS, port=LCD_PORT, cols=16, rows=2):
+        self._lcd = CharLCD(
+            i2c_expander="PCF8574",
+            address=address,
+            port=port,
+            cols=cols,
+            rows=rows,
+            charmap="A02",
+            auto_linebreaks=True,
+            backlight_enabled=True,
+        )
+        self._cols = cols
+
+    def write_string(self, text, line):
+        self._lcd.cursor_pos = (line - 1, 0)
+        self._lcd.write_string(text[: self._cols].ljust(self._cols))
+
+    def clear(self):
+        self._lcd.clear()
+
+    def backlight(self, state):
+        self._lcd.backlight_enabled = bool(state)
+
+
+# ---------------------------------------------------------------------------
 # Setup GPIO & display
 # ---------------------------------------------------------------------------
 
-GPIO.setmode(GPIO.BCM)
-GPIO.setwarnings(False)
-GPIO.setup(BEEPER_PIN, GPIO.OUT, initial=GPIO.LOW)
+beeper = OutputDevice(BEEPER_PIN, active_high=True, initial_value=False)
 
-display = drivers.LCD()  # Menggunakan kelas LCD dari drivers.py
+display = LCDAdapter()
 
 running = True
 
@@ -115,6 +161,7 @@ def center_text(text, width=16):
 # ---------------------------------------------------------------------------
 # Fetching
 # ---------------------------------------------------------------------------
+
 
 def fetch_prayer_timings():
     """Ambil jadwal sholat hari ini. Retry dengan backoff kalau gagal."""
@@ -147,6 +194,7 @@ def fetch_prayer_timings():
 # ---------------------------------------------------------------------------
 # Info sistem: IP address & uptime
 # ---------------------------------------------------------------------------
+
 
 def get_ip_address():
     """
@@ -191,14 +239,15 @@ def get_uptime_string():
 # Beeper / alarm
 # ---------------------------------------------------------------------------
 
+
 def beep():
-    GPIO.output(BEEPER_PIN, GPIO.HIGH)
+    beeper.on()
     time.sleep(0.1)
-    GPIO.output(BEEPER_PIN, GPIO.LOW)
+    beeper.off()
     time.sleep(0.1)
-    GPIO.output(BEEPER_PIN, GPIO.HIGH)
+    beeper.on()
     time.sleep(0.1)
-    GPIO.output(BEEPER_PIN, GPIO.LOW)
+    beeper.off()
 
 
 def display_prayer_time(prayer_name, prayer_time):
@@ -250,6 +299,7 @@ def display_prayer_time(prayer_name, prayer_time):
 # ---------------------------------------------------------------------------
 # Main loop
 # ---------------------------------------------------------------------------
+
 
 def get_due_prayer(timings, now, already_alerted_today):
     """
@@ -379,5 +429,5 @@ if __name__ == "__main__":
         display.clear()
         display.write_string("Halted...", 1)
         display.write_string("Halted...", 2)
-        GPIO.cleanup()
+        beeper.off()
         logging.info("Program ended")
